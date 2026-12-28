@@ -1,10 +1,12 @@
 """
 footage_fetcher.py
-Downloads stock video clips from Pexels and/or Pixabay.
-Falls back to the secondary source if the primary fails or returns nothing.
+Downloads stock video clips from Pexels/Pixabay, OR generates free AI visuals
+using Pollinations.ai (no API key required) and converts them to MP4 via FFmpeg.
 """
 
 import requests
+import subprocess
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Optional
@@ -16,12 +18,9 @@ import config
 
 def _search_pexels(query: str) -> Optional[str]:
     """Return a download URL for the best matching Pexels video clip."""
-    key = config.PEXELS_API_KEY
+    key = getattr(config, "PEXELS_API_KEY", "")
     if not key:
-        raise ValueError(
-            "\n[!] PEXELS_API_KEY not set in config.py\n"
-            "    Get a free key at: https://www.pexels.com/api/"
-        )
+        raise ValueError("PEXELS_API_KEY not set in config.py")
 
     url = "https://api.pexels.com/videos/search"
     params = {
@@ -45,14 +44,12 @@ def _search_pexels(query: str) -> Optional[str]:
         duration = video.get("duration", 0)
         if duration < config.FOOTAGE_MIN_DURATION:
             continue
-        # Pick the HD or SD video file
         files = video.get("video_files", [])
         for quality in ["hd", "sd"]:
             for f in files:
                 if f.get("quality") == quality and f.get("link"):
                     return f["link"]
 
-    # Fallback: just return first available file
     try:
         return videos[0]["video_files"][0]["link"]
     except (IndexError, KeyError):
@@ -63,12 +60,9 @@ def _search_pexels(query: str) -> Optional[str]:
 
 def _search_pixabay(query: str) -> Optional[str]:
     """Return a download URL for the best matching Pixabay video clip."""
-    key = config.PIXABAY_API_KEY
+    key = getattr(config, "PIXABAY_API_KEY", "")
     if not key:
-        raise ValueError(
-            "\n[!] PIXABAY_API_KEY not set in config.py\n"
-            "    Get a free key at: https://pixabay.com/api/docs/"
-        )
+        raise ValueError("PIXABAY_API_KEY not set in config.py")
 
     url = "https://pixabay.com/api/videos/"
     params = {
@@ -91,13 +85,48 @@ def _search_pixabay(query: str) -> Optional[str]:
 
     for hit in hits:
         videos = hit.get("videos", {})
-        # Prefer large > medium > small > tiny
         for size in ["large", "medium", "small", "tiny"]:
             v = videos.get(size, {})
             if v.get("url"):
                 return v["url"]
 
     return None
+
+
+# ── Pollinations.ai (Free, No API Key) ────────────────────────────────────────
+
+def _fetch_pollinations_clip(query: str, out_path: Path) -> Optional[Path]:
+    """Generate a vertical AI image via Pollinations.ai and convert it to an MP4 clip."""
+    prompt = urllib.parse.quote(f"{query}, cinematic lighting, high quality, vertical composition")
+    # 1080x1920 for vertical Shorts
+    img_url = f"https://image.pollinations.ai/prompt/{prompt}?width=1080&height=1920&nologo=true"
+    tmp_img = out_path.with_suffix(".jpg")
+
+    print(f"      Generating free AI visual via Pollinations: '{query}'")
+    headers = {"User-Agent": "Mozilla/5.0"}
+    req = urllib.request.Request(img_url, headers=headers)
+    with urllib.request.urlopen(req, timeout=60) as response:
+        with open(tmp_img, "wb") as f:
+            f.write(response.read())
+
+    # Convert static image into a looping MP4 video clip using FFmpeg
+    duration = str(max(getattr(config, "FOOTAGE_MIN_DURATION", 6), 6))
+    cmd = [
+        "ffmpeg", "-y",
+        "-loop", "1",
+        "-i", str(tmp_img),
+        "-c:v", "libx264",
+        "-t", duration,
+        "-pix_fmt", "yuv420p",
+        "-vf", "scale=1080:1920",
+        str(out_path),
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    if tmp_img.exists():
+        tmp_img.unlink()
+
+    return out_path
 
 
 # ── Downloader ────────────────────────────────────────────────────────────────
@@ -110,7 +139,7 @@ def _download(url: str, out_path: Path) -> Path:
     with urllib.request.urlopen(req, timeout=60) as response:
         total = int(response.headers.get("Content-Length", 0))
         downloaded = 0
-        chunk_size = 1024 * 256  # 256 KB
+        chunk_size = 1024 * 256
 
         with open(out_path, "wb") as f:
             while True:
@@ -132,14 +161,14 @@ def _download(url: str, out_path: Path) -> Path:
 def fetch_clip(query: str, out_path: Path) -> Optional[Path]:
     """
     Fetch one stock video clip for the given query.
-    Tries FOOTAGE_PREFER source first, falls back to FOOTAGE_FALLBACK.
-    Returns None if both fail (caller should use a static slide instead).
+    Tries FOOTAGE_PREFER, then FOOTAGE_FALLBACK, and finally falls back
+    to free Pollinations.ai visuals (no API key required).
     """
-    prefer  = config.FOOTAGE_PREFER.lower()
-    fallback = config.FOOTAGE_FALLBACK.lower()
+    prefer = getattr(config, "FOOTAGE_PREFER", "pexels").lower()
+    fallback = getattr(config, "FOOTAGE_FALLBACK", "pixabay").lower()
 
     sources = {
-        "pexels":  _search_pexels,
+        "pexels": _search_pexels,
         "pixabay": _search_pixabay,
     }
 
@@ -150,41 +179,40 @@ def fetch_clip(query: str, out_path: Path) -> Optional[Path]:
             print(f"      Searching {source_name}: '{query}'")
             video_url = sources[source_name](query)
             if video_url:
-                print(f"        Found clip. Downloading...")
+                print("        Found clip. Downloading...")
                 return _download(video_url, out_path)
             else:
                 print(f"        No results on {source_name}, trying fallback...")
         except Exception as e:
             print(f"        {source_name} error: {e} — trying fallback...")
 
-    print(f"        [Warning] No footage found for '{query}'. Will use static slide.")
+    # Final free fallback: Pollinations.ai (no API key needed)
+    try:
+        return _fetch_pollinations_clip(query, out_path)
+    except Exception as e:
+        print(f"        Pollinations error: {e} — will use static slide.")
+
     return None
 
 
 def fetch_all_clips(script: dict, job_dir: Path) -> list[Optional[Path]]:
     """
-    Download one clip per script point + one for the intro.
-    Returns a list aligned with the slide order:
-      [intro_clip, point_1_clip, ..., point_5_clip, outro_clip]
-    None entries mean no footage was found — video_assembler will use static slides.
+    Download/generate one clip per script point + intro + outro.
     """
     footage_dir = job_dir / "footage"
     footage_dir.mkdir(exist_ok=True)
 
     clips = []
 
-    # Intro: use first point's query as the intro backdrop
     intro_query = script["points"][0]["footage_query"]
     intro_path = footage_dir / "intro.mp4"
     clips.append(fetch_clip(intro_query, intro_path))
 
-    # One clip per point
     for i, point in enumerate(script["points"]):
         query = point.get("footage_query", point["heading"])
         out_path = footage_dir / f"point_{i+1}.mp4"
         clips.append(fetch_clip(query, out_path))
 
-    # Outro: reuse a generic "subscribe" type backdrop
     outro_path = footage_dir / "outro.mp4"
     clips.append(fetch_clip("cinematic sky timelapse", outro_path))
 
